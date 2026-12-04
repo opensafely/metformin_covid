@@ -628,8 +628,7 @@ actions:
         dataset: output/seqtrials/dataset_dm_algo.arrow
 
   # diabetes-algo reads/writes relative to output/, hence the seqtrials/ prefix in df_input/df_output.
-  # df_input/df_output are given as flags on the run line (not in config), because OpenSAFELY
-  # does not allow two actions with an identical run command (diabetes_algo uses the same version)
+  # df_input/df_output are given as flags on the run line (not in config), because OpenSAFELY does not allow two actions with an identical run command (diabetes_algo uses the same version)
   st_diabetes_algo:
     run: diabetes-algo:v0.0.10 --df_input=seqtrials/dataset_dm_algo.arrow --df_output=seqtrials/data_processed_dm_algo.csv.gz
     config:
@@ -695,11 +694,23 @@ actions:
       highly_sensitive:
         dataset: output/seqtrials/dataset_seqtrials.arrow
 
-  # Collector: runs the full seqtrials pipeline (add the final st_ actions to needs as they are created)
+  st_data_process_seqtrials:
+    run: r:v2 analysis/seqtrials/data_process_seqtrials.R
+    needs:
+    - st_study_dates
+    - st_generate_dataset_seqtrials
+    outputs:
+      highly_sensitive:
+        dataset_severecovid: output/seqtrials/data/data_seqtrials_severecovid.arrow
+      moderately_sensitive:
+        flowchart_severecovid: output/seqtrials/data_description/flowchart_trials_severecovid_midpoint6.csv
+        checks: output/seqtrials/data_description/checks_seqtrials_midpoint6.csv
+
+  # Collector: runs the full seqtrials pipeline (we only have to add the final st_ action to 'needs')
   st_run_all:
     run: r:v2 analysis/pipeline_done.R seqtrials
     needs:
-    - st_generate_dataset_seqtrials
+    - st_data_process_seqtrials
     outputs:
       moderately_sensitive:
         done: output/seqtrials/st_done.txt
