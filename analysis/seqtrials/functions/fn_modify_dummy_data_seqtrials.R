@@ -8,6 +8,16 @@
 #   * deregistration (some practice moves), death on the same day as the deregistration, outcomes in the same period as death or deregistration
 #   * implausible lab values, HbA1c > 75, missing HbA1c
 #   * people aged > 85, care home, hospitalised, not registered at trial start
+#   * varying numbers of lab measurements, a few people with more than 20 (chain truncation check)
+#
+# The whole file is ONE function. Its sections: 
+# - helper functions
+# - person-level variables (incl. drugs, vaccination, comorbidities)
+# - outcomes
+# - per-trial variables (_t0.._t6, incl. deregistration and the negative control grid)
+# - edge cases for the ordering of events
+# - lab measurement chains
+#
 ################################################################################
 fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
                                            trial_step = 30L, n_trials = 7L,
@@ -16,6 +26,9 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
   window_start <- studystart_date - trial_step * (n_trials - 1L)
   n_grid <- as.integer(studyend_date - window_start) %/% trial_step + 1L
 
+  ##############################################################################
+  # Helper functions (used throughout this function)
+  ##############################################################################
   # random date between from and to (both inclusive)
   rdate <- function(from, to) from + floor(runif(length(from)) * (as.integer(to - from) + 1))
   # keep a date with probability p, otherwise NA
@@ -177,7 +190,7 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
   }
 
   ##############################################################################
-  # Edge cases for the ordering of events within an interval (LTFU > competing event > outcome)
+  # Edge cases for the ordering of events within an interval: events are ordered by date, and on the same day LTFU wins over the competing event, which wins over the outcome ("LTFU > competing event > outcome")
   ##############################################################################
   # deregistration a few days after a severe COVID-19 event (often in the same 30-day interval)
   idx <- which(!is.na(d$out_date_severecovid) & is.na(d$out_date_covid_death))
@@ -224,6 +237,20 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
     ) %>%
     filter(runif(n()) < 0.92) %>% # some measurements (incl. some diagnostic HbA1c) are missing
     mutate(diag = diag[match(patient_id, d$patient_id)])
+  # varying number of measurements per person: keep only the first 1 to 10
+  n_keep <- setNames(sample(1:n_meas, n, replace = TRUE), d$patient_id)
+  meas <- meas %>%
+    group_by(patient_id) %>%
+    filter(row_number() <= n_keep[as.character(patient_id[1])]) %>%
+    ungroup()
+  # ca. 5% with frequent measurements (every 10-25 days after the diagnosis, 30 of them), so that some exceed the chain length of 20 (truncation check)
+  many_ids <- d$patient_id[runif(n) < 0.05]
+  many <- tibble(patient_id = rep(many_ids, each = 30L), diag = rep(diag[match(many_ids, d$patient_id)], each = 30L)) %>%
+    group_by(patient_id) %>%
+    mutate(date = diag + cumsum(sample(10:25, n(), replace = TRUE))) %>%
+    ungroup() %>%
+    mutate(hba1c = round(rnorm(n(), 60, 8)), bmi = round(rnorm(n(), 31, 5), 1),
+           chol = round(rnorm(n(), 4.8, 0.8), 1), hdl_chol = round(pmax(rnorm(n(), 1.2, 0.3), 0.3), 2))
   # a few measurements within the 30 days before a metformin start (for the covariate rule in intervals with a treatment change)
   pre_treat <- tibble(patient_id = d$patient_id, diag = diag, metfin = d$exp_date_metfin_first) %>%
     filter(!is.na(metfin), metfin > diag + 5, runif(n()) < 0.5) %>%
@@ -238,7 +265,7 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
   late_start <- setNames(sample(200:400, length(old_ids), replace = TRUE), old_ids)
   meas <- meas %>%
     filter(!(patient_id %in% old_ids & date < diag + late_start[as.character(patient_id)]))
-  meas <- bind_rows(meas, pre_treat, old_hba1c)
+  meas <- bind_rows(meas, pre_treat, old_hba1c, many)
   n_chain <- 20L
   for (lab in c("hba1c", "bmi", "chol", "hdl_chol")) {
     m_lab <- meas %>% filter(!is.na(.data[[lab]])) %>% select(patient_id, diag, date, value = all_of(lab))

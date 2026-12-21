@@ -35,22 +35,24 @@ fn_last_measurement <- function(patient_id, ref_date, meas, earliest_date) {
 
 # Add the shifted event columns for ONE outcome and cut the rows at the last interval
 # - Row k gets the events that occur in the NEXT interval (k + 1)
-# - Ordering of events: by their exact dates (also within the same interval: the event that happened first is recorded, e.g. a COVID-19 hospitalisation on day 3 and a deregistration
-#   on day 20 of the same interval => outcome is recorded/shifted). On the SAME DAY the order is LTFU > competing event > outcome. 
+# - Ordering of events: by their exact dates (also within the same interval: the event that happened first is recorded, e.g. a COVID-19 hospitalisation on day 3 and a deregistration on day 20 of the same interval => outcome is recorded/shifted). 
+# -- Ties on the SAME DAY: LTFU wins over the competing event, and the competing event wins over the outcome ("LTFU > competing event > outcome", e.g. deregistration and severe COVID-19 on the same day => censored).
 #   Recorded:
 #     LTFU first:            cense = 1, outcome and compevent missing (coded 0, SEQTaRget does not allow NA)
 #     competing event first: compevent = 1, outcome missing (coded 0), cense = 0; an outcome
 #                            after the competing event is ignored
 #     outcome first:         outcome = 1, cense = 0, compevent = 0
-# - Last row: the row before the interval with the LTFU, the competing event or the outcome. Otherwise the last complete interval before study end.
-#   PS: Rows end ALSO at the competing event since SEQTaRget fits the outcome and competing event models on the same rows and combines them into the cumulative incidence, which requires no rows after the competing event, for a TOTAL EFFECT
-# - person: one row per person with patient_id, int_studyend, the event dates date_ltfu, date_outcome, date_compevent and their interval indices int_ltfu, int_outcome, int_compevent (NA = no event)
+# - Last row: the row before the interval with the LTFU, the competing event or the outcome. Otherwise the row before the last fully observed interval (int_lastfull), so the outcome window of every row is complete, events in the partly observed interval containing the study end are not used.
+# - PS: Rows end ALSO at the competing event since SEQTaRget fits the outcome and competing event models on the same rows and combines them into the cumulative incidence, which requires no rows after the competing event, for a TOTAL EFFECT
+# - person: one row per person with patient_id, int_lastfull, the event dates date_ltfu, date_outcome, date_compevent and their interval indices int_ltfu, int_outcome, int_compevent (NA = no event)
 # - rows: person-interval data with patient_id and time
 fn_add_shifted_events <- function(rows, person) {
   person <- person %>%
     mutate(
-      # LTFU (deregistration before death, by definition) wins same-day ties with the outcome
-      row_cense = if_else(!is.na(date_ltfu) & (is.na(date_outcome) | date_ltfu <= date_outcome),
+      # LTFU: on or before the outcome and the competing event (wins same-day ties with both). With death as the competing event, LTFU is before it by definition, but now the comparison keeps the function correct for a non-death competing event (see row_cense)
+      row_cense = if_else(!is.na(date_ltfu) &
+                            (is.na(date_outcome) | date_ltfu <= date_outcome) &
+                            (is.na(date_compevent) | date_ltfu <= date_compevent),
                           int_ltfu - 1L, NA_integer_),
       # competing event: before the LTFU, and on or before the outcome (wins same-day ties)
       row_compevent = if_else(!is.na(date_compevent) & (is.na(date_ltfu) | date_compevent < date_ltfu) &
@@ -60,7 +62,7 @@ fn_add_shifted_events <- function(rows, person) {
       row_outcome = if_else(!is.na(date_outcome) & (is.na(date_ltfu) | date_outcome < date_ltfu) &
                               (is.na(date_compevent) | date_outcome < date_compevent),
                             int_outcome - 1L, NA_integer_),
-      last_row = pmin(row_cense, row_compevent, row_outcome, int_studyend - 1L, na.rm = TRUE)
+      last_row = pmin(row_cense, row_compevent, row_outcome, int_lastfull - 1L, na.rm = TRUE)
     )
   rows %>%
     inner_join(select(person, patient_id, row_cense, row_compevent, row_outcome, last_row), by = "patient_id") %>%

@@ -11,7 +11,8 @@
 #  covariates = latest information at the interval START, or, in the interval with a treatment change, the latest information BEFORE the change (same day = before)
 #  treat = treatment during the interval
 #  outcome = event during the NEXT interval (shifted one row up), likewise the competing event and loss to follow-up (LTFU)
-# Ordering of outcome events: by their exact dates (also within an interval); on the same day: LTFU > competing event > outcome. Rows end at the first of them.
+# Ordering of outcome events: by their exact dates (also within an interval). Ties on the same day: LTFU wins over the competing event, which wins over the outcome ("LTFU > competing event > outcome"). 
+# Rows end at the first of them, or before the last fully observed interval before study end
 # Eligibility (sequential emulation, as in the manuscript): criteria met before the treatment change if a drug is started in the trial's first interval, otherwise at the trial start.
 #
 # Based on the landmark PPA scripts (PPA_01_add_intervals.R, PPA_02_add_events.R) and data_process.R (cleaning and categories), see the comments "as in landmark".
@@ -108,7 +109,9 @@ data <- data %>%
                                    exp_date_megli_first, exp_date_agi_first, exp_date_insulin_first,
                                    na.rm = TRUE),
     # Interval indices
-    int_studyend = fn_interval_index(studyend_date, elig_date_t2dm, TRIAL_STEP),
+    # Last interval that is fully observed before study end (events are extracted up to study end, inclusive): interval j is complete if diagnosis + 30*j + 29 <= study end.
+    # The interval containing study end is only partly observed and is dropped for everyone (incl. its events)
+    int_lastfull = as.integer((as.integer(studyend_date - elig_date_t2dm) + 1L) %/% TRIAL_STEP) - 1L,
     int_ltfu = fn_interval_index(cens_date_ltfu, elig_date_t2dm, TRIAL_STEP)
   )
 
@@ -118,10 +121,10 @@ data <- data %>%
 print("Expand to one row per person per 30-day interval")
 # [STEP 1] Interval length 30 days, anchored at the T2DM diagnosis (time 0). 
 # With sequential trials, trial k starts at the start of interval k
-# Rows 0 ... int_studyend - 1: the outcome of a row is taken from the NEXT interval, so the last possible row is the one before the interval containing the study end.
+# Rows 0 ... int_lastfull - 1: the outcome of a row is taken from the NEXT interval, so the last possible row is the one before the last fully observed interval (the partly observed interval containing the study end is not used)
 # All rows up to then are created here (also after death or LTFU, needed to assess the eligibility at each trial start).
 df_long <- data %>%
-  mutate(n_rows = pmax(int_studyend, 0L)) %>%
+  mutate(n_rows = pmax(int_lastfull, 0L)) %>%
   filter(n_rows > 0) %>%
   select(patient_id, elig_date_t2dm, n_rows) %>%
   uncount(n_rows, .id = "time") %>%
@@ -216,11 +219,12 @@ df_long <- df_long %>%
     ),
     # STP: descriptives only (too many levels for the models)
     cov_cat_stp = factor(coalesce(as.character(cov_cat_stp), "Unknown")),
-    # Smoking: unknown (M, or missing) collapsed with ever, as in landmark
+    # Smoking: unknown (M = no smoking code, or missing) kept as its own level. Note: landmark collapsed it with ever due to low count. Added a check below.
     cov_cat_smoking_status = fn_case_when(
       cov_cat_smoking_status == "S" ~ "Smoker",
       cov_cat_smoking_status == "N" ~ "Never",
-      TRUE ~ "Ever"
+      cov_cat_smoking_status == "E" ~ "Ever",
+      TRUE ~ "Unknown"
     ),
     across(c(cov_num_consrate, cov_num_counthba1c, cov_num_countlifestyle), ~ coalesce(.x, 0))
   )
@@ -330,8 +334,8 @@ df_long <- df_long %>%
 elig_exclusions_general <- rlang::exprs(
   "Trial start before study start" =
     trial_start < studystart_date,
-  "Trial start in the last (incomplete) interval before study end, or later" =
-    k_trial >= int_studyend,
+  "Trial start too close to study end (i.e. the trial's first interval and the next interval are not both fully observed)" =
+    k_trial >= int_lastfull,
   "Died on or before the trial start" =
     !is.na(out_date_death) & out_date_death <= trial_start,
   "Deregistered (LTFU) on or before the trial start" =
@@ -395,7 +399,7 @@ fn_build_outcome_dataset <- function(name, outcome_date, compevent_date, outcome
 
   ## Person-level interval indices of the events (NA = no event)
   person <- data %>%
-    transmute(patient_id, int_studyend,
+    transmute(patient_id, int_lastfull,
               date_ltfu = cens_date_ltfu,
               date_outcome = .data[[outcome_date]],
               date_compevent = .data[[compevent_date]],
@@ -435,8 +439,8 @@ fn_build_outcome_dataset <- function(name, outcome_date, compevent_date, outcome
     df_trial_k <- people %>%
       mutate(trial_start = elig_date_t2dm + TRIAL_STEP * k_trial, k_trial = k_trial) %>%
       left_join(df_long %>% filter(time == k_trial) %>% select(-elig_date_t2dm), by = "patient_id") %>%
-      left_join(select(data, patient_id, int_studyend_p = int_studyend), by = "patient_id") %>%
-      mutate(int_studyend = coalesce(int_studyend, int_studyend_p),
+      left_join(select(data, patient_id, int_lastfull_p = int_lastfull), by = "patient_id") %>%
+      mutate(int_lastfull = coalesce(int_lastfull, int_lastfull_p),
              # eligibility reference date (manuscript rule): treatment start if a drug is started in the first interval, otherwise the trial start
              elig_ref_date = cov_ref_date)
     elig <- fn_apply_exclusions(df_trial_k, elig_exclusions, group = paste("Trial", k_trial))
@@ -586,20 +590,22 @@ checks <- bind_rows(
   tibble(
     check = c(
       "People in the dataset",
-      "People with a T2DM diagnosis in the last 30 days before study end (no complete interval)",
+      "People without any row (fewer than 2 fully observed 30-day intervals between diagnosis, i.e. first trial start, and study end)",
       "LTFU (deregistration before death and study end)",
       "of which practice moves (re-registered the next day)",
       "COVID-19 vaccine dose 5 recorded",
       "COVID-19 vaccine dose 6 recorded (expected ~0)",
+      "Smoking status unknown at the T2DM diagnosis",
       paste0("More than ", N_LAB_CHAIN, " measurements after diagnosis (chain truncated): ", LABS)
     ),
     n = c(
       n_people,
-      sum(data$int_studyend <= 0),
+      sum(data$int_lastfull <= 0),
       sum(!is.na(data$cens_date_ltfu)),
       sum(data$cens_bin_ltfu_move),
       sum(!is.na(data$cov_date_covid_vax_5)),
       sum(!is.na(data$cov_date_covid_vax_6)),
+      sum(is.na(data$cov_cat_smoking_status_t0) | as.character(data$cov_cat_smoking_status_t0) == "M"),
       sapply(LABS, function(lab) sum(coalesce(data[[paste0("cov_num_", lab, "_count")]], 0) > N_LAB_CHAIN))
     )
   ),
