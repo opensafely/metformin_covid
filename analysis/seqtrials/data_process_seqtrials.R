@@ -1,7 +1,7 @@
 ################################################################################
 # SEQTRIALS PIPELINE - build the person-interval datasets for SEQTaRget (one per outcome)
 #
-# Input: output/seqtrials/dataset_seqtrials.arrow (one row per person, see dataset_definition_seqtrials.py: fixed variables, first-ever dates, status at each trial start _t0.._t6, lab measurement chains _m0.._m20)
+# Input: output/seqtrials/dataset_seqtrials.arrow (one row per person, see dataset_definition_seqtrials.py: fixed variables, first-ever dates, status at each trial start _t0.._t6, time-updated covariates on the 30-day grid _g0.._g31, lab measurement chains _m0.._m20)
 # Output: output/seqtrials/data/data_seqtrials_<outcome>.arrow: one row per person per 30-day interval, time = 0, 1, 2, ... (interval i = [diagnosis + 30*i, + 29 days]) - Intervals are fixed 30-day blocks, not calendar months
 # The input of SEQTaRget::SEQuential(). SEQTaRget expands the trials itself: every row with eligible = 1 starts a trial (only time 0..6 = trial k, at diagnosis + 30*k).
 # For now, we only implement the primary outcome (severe COVID-19). One dataset for each outcome.
@@ -132,7 +132,7 @@ df_long <- data %>%
     time = time - 1L,
     period_start = elig_date_t2dm + TRIAL_STEP * time,
     period_end = period_start + TRIAL_STEP - 1L,
-    k = pmin(time, MAX_TRIAL_TIME) # per-trial variables: _t6 carried forward after trial 6
+    k = pmin(time, MAX_TRIAL_TIME) # per-trial (eligibility) variables: _t6 carried forward after trial 6 (but only used at the trial starts 0-6)
   )
 
 ## Attach the per-trial (_t0.._t6) and the person-level variables status at each trial start. Only the variables needed for eligibility are renamed elig_*
@@ -143,12 +143,20 @@ df_trial <- data %>%
   rename(elig_num_age = cov_num_age, elig_bin_registered = cov_bin_registered,
          elig_bin_hosp = cov_bin_hosp, elig_bin_carehome = cov_bin_carehome,
          elig_bin_palliative = cov_bin_palliative, elig_bin_metfin_interaction = cov_bin_metfin_interaction)
+## Attach the time-updated covariates on the 30-day grid (_g0.._g31): row`time gets the status at its interval start (grid point i = time)
+grid_covariates <- c("cov_cat_smoking_status", "cov_num_consrate", "cov_num_counthba1c", "cov_num_countlifestyle")
+df_grid <- data %>%
+  select(patient_id, matches(paste0("^(", paste(grid_covariates, collapse = "|"), ")_g[0-9]+$"))) %>%
+  mutate(across(starts_with("cov_cat_"), as.character)) %>%
+  pivot_longer(-patient_id, names_to = c(".value", "time"), names_pattern = "^(.*)_g([0-9]+)$") %>%
+  mutate(time = as.integer(time))
 df_person <- data %>%
   select(!matches("_g[0-9]+$|_t[0-6]$|_m[0-9]+$"), -elig_date_t2dm)
 df_long <- df_long %>%
   left_join(df_trial, by = c("patient_id", "k")) %>%
+  left_join(df_grid, by = c("patient_id", "time")) %>%
   left_join(df_person, by = "patient_id")
-rm(df_trial, df_person)
+rm(df_trial, df_grid, df_person)
 
 ################################################################################
 # 4.0 [STEP 3.1] Treatment per interval and the time of the treatment change
@@ -170,8 +178,8 @@ df_long <- df_long %>%
 # 5.0 [STEP 3.2 + 5] Covariates per interval
 ################################################################################
 print("Covariates per interval")
-# [STEP 3.2] Time-varying covariates: latest information on or before cov_ref_date (interval start; or the treatment change in that interval), carried forward from earlier intervals.
-# Exceptions (only available at the trial starts, from the _t variables): deprivation, rural/urban, region, STP, smoking, consultation rate, HbA1c/lifestyle counts = status at the interval start of trials 0-6, _t6 carried forward afterwards.
+# [STEP 3.2] Time-varying covariates: latest information on or before cov_ref_date (interval start; or the treatment change in that interval), carried forward from earlier intervals. Exceptions:
+# - smoking, consultation rate, HbA1c/lifestyle counts (30-day grid, _g variables): status at the interval START, also in the interval with the treatment change
 # [STEP 5] Fixed covariates are the same in all rows; SEQTaRget creates the baseline values (_bas) of the time-varying covariates from each trial's first row.
 
 #### 5.1 Fixed covariates (categories as in landmark data_process.R)
@@ -187,17 +195,8 @@ df_long <- df_long %>%
     ),
     cov_bin_healthcare_worker = as.integer(coalesce(cov_bin_healthcare_worker, FALSE)),
     # Prediabetes: compared with the DIAGNOSIS date, not the interval (an HbA1c of 42-47.9 after the diagnosis means well-controlled diabetes, not prediabetes) -> fixed covariate
-    cov_bin_prediabetes = as.integer(!is.na(cov_date_prediabetes) & cov_date_prediabetes <= elig_date_t2dm)
-  )
-
-#### 5.2 Covariates from the trial starts (status at the interval start, _t6 carried forward)
-df_long <- df_long %>%
-  mutate(
-    # Age: exact age at the trial start (elig_num_age) is used for eligibility; as covariate, age at diagnosis plus the elapsed time (keeps increasing after trial 6)
-    cov_num_age = first(elig_num_age) + TRIAL_STEP * time / 365.25,
-    .by = patient_id
-  ) %>%
-  mutate(
+    cov_bin_prediabetes = as.integer(!is.na(cov_date_prediabetes) & cov_date_prediabetes <= elig_date_t2dm),
+    # Area and practice at the T2DM diagnosis
     cov_cat_deprivation_5 = factor(coalesce(as.character(cov_cat_deprivation_5), "Unknown"),
                                    levels = c("1 (most deprived)", "2", "3", "4", "5 (least deprived)", "Unknown")),
     cov_cat_rural_urban = fn_case_when(
@@ -218,7 +217,17 @@ df_long <- df_long %>%
       TRUE ~ "Unknown"
     ),
     # STP: descriptives only (too many levels for the models)
-    cov_cat_stp = factor(coalesce(as.character(cov_cat_stp), "Unknown")),
+    cov_cat_stp = factor(coalesce(as.character(cov_cat_stp), "Unknown"))
+  )
+
+#### 5.2 Time-updated covariates: age, and the 30-day grid (status at the interval start)
+df_long <- df_long %>%
+  mutate(
+    # Age: exact age at the trial start (elig_num_age) is used for eligibility; as covariate, age at diagnosis plus the elapsed time (keeps increasing after trial 6)
+    cov_num_age = first(elig_num_age) + TRIAL_STEP * time / 365.25,
+    .by = patient_id
+  ) %>%
+  mutate(
     # Smoking: unknown (M = no smoking code, or missing) kept as its own level. Note: landmark collapsed it with ever due to low count. Added a check below.
     cov_cat_smoking_status = fn_case_when(
       cov_cat_smoking_status == "S" ~ "Smoker",
@@ -383,9 +392,9 @@ elig_exclusions_general <- rlang::exprs(
 ################################################################################
 # 7.0 [STEP 3.3 + 4 + extensions] Per outcome: events, last interval, eligibility, save
 ################################################################################
-covariates_fixed <- c("cov_cat_sex", "cov_cat_ethnicity", "cov_bin_healthcare_worker", "cov_bin_prediabetes")
-covariates_tv <- c("cov_num_age", "cov_cat_deprivation_5", "cov_cat_rural_urban", "cov_cat_region",
-                   "cov_cat_smoking_status", "cov_num_consrate", "cov_num_counthba1c", "cov_num_countlifestyle",
+covariates_fixed <- c("cov_cat_sex", "cov_cat_ethnicity", "cov_bin_healthcare_worker", "cov_bin_prediabetes",
+                      "cov_cat_deprivation_5", "cov_cat_rural_urban", "cov_cat_region")
+covariates_tv <- c("cov_num_age", "cov_cat_smoking_status", "cov_num_consrate", "cov_num_counthba1c", "cov_num_countlifestyle",
                    # obesity only via the BMI groups ("Obese" = cov_bin_obesity; both would be collinear), as in landmark
                    paste0("cov_bin_", setdiff(comorbidities, "obesity")), "cov_cat_bmi_groups",
                    # HbA1c continuous; categories kept for descriptives
@@ -605,7 +614,7 @@ checks <- bind_rows(
       sum(data$cens_bin_ltfu_move),
       sum(!is.na(data$cov_date_covid_vax_5)),
       sum(!is.na(data$cov_date_covid_vax_6)),
-      sum(is.na(data$cov_cat_smoking_status_t0) | as.character(data$cov_cat_smoking_status_t0) == "M"),
+      sum(is.na(data$cov_cat_smoking_status_g0) | as.character(data$cov_cat_smoking_status_g0) == "M"),
       sapply(LABS, function(lab) sum(coalesce(data[[paste0("cov_num_", lab, "_count")]], 0) > N_LAB_CHAIN))
     )
   ),

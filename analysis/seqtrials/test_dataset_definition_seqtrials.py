@@ -29,6 +29,9 @@ PALLIATIVE = "1025611000000105"  # palliative_snomed
 FRACTURE = "M484"  # fracture_icd10
 COVID_ICD10 = "U071"  # covid_codes_incl_clin_diag
 COVID_VACCINE = "SARS-2 CORONAVIRUS"
+HBA1C_TEST = "1003671000000109"  # hba1c_measurement_snomed (HbA1c test count)
+SMOKING_NEVER = "1371."  # smoking_clear, category N (not in ever_smoking)
+SMOKING_CURRENT = "1372."  # smoking_clear, category S (also in ever_smoking)
 
 EVENT_TABLES = [
     "addresses", "apcs", "appointments", "clinical_events", "emergency_care_attendances",
@@ -179,7 +182,7 @@ test_data = {
         expected_columns={
             "cov_bin_registered_t0": True,
             "cens_date_dereg_t0": None, "cens_bin_dereg_move_t0": False,
-            "cov_cat_region_t0": "London",
+            "cov_cat_region": "London", "cov_cat_stp": "E54000001",
         },
     ),
     ## 7: new registration the day after the deregistration -> practice move; at trial 4 the new registration is active
@@ -268,6 +271,32 @@ test_data = {
             "out_date_dm_death": d(200),
             "out_date_covid_death": None,
             "cov_date_prediabetes": d(-200),
+        },
+    ),
+
+    ###################################################################################
+    # H. TIME-UPDATED COVARIATES ON THE 30-DAY GRID (status at D+30i, inclusive)
+    ###################################################################################
+    ## 13: smoking changes during the follow-up, window boundaries of the consultation rate (366 days), and a HbA1c test count (732 days)
+    13: make_patient(
+        clinical_events=[
+            {"date": d(-100), "ctv3_code": SMOKING_NEVER},     # g0: never
+            {"date": d(30), "ctv3_code": SMOKING_CURRENT},     # on g1 -> smoker from g1 (also an ever-smoking code)
+            {"date": d(65), "ctv3_code": SMOKING_NEVER},       # g3: latest = never, but ever smoked -> ex-smoker
+            {"date": d(-732), "snomedct_code": HBA1C_TEST},    # g0 - 732 days -> counted in g0, not in g1
+        ],
+        appointments=[
+            {"start_date": d(-366), "status": "Finished"},     # g0 - 366 days -> counted in g0, not in g1
+            {"start_date": d(30), "status": "Finished"},       # on g1 -> counted in g1
+            {"start_date": d(31), "status": "Cancelled by Patient"},  # not attended -> not counted
+        ],
+        expected_in_population=True,
+        expected_columns={
+            "cov_cat_smoking_status_g0": "N", "cov_cat_smoking_status_g1": "S",
+            "cov_cat_smoking_status_g2": "S", "cov_cat_smoking_status_g3": "E",
+            "cov_num_consrate_g0": 1, "cov_num_consrate_g1": 1, "cov_num_consrate_g2": 1,
+            "cov_num_counthba1c_g0": 1, "cov_num_counthba1c_g1": 0,
+            "cov_num_countlifestyle_g0": 0,
         },
     ),
 }

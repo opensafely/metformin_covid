@@ -14,7 +14,7 @@
 # - helper functions
 # - person-level variables (incl. drugs, vaccination, comorbidities)
 # - outcomes
-# - per-trial variables (_t0.._t6, incl. deregistration and the negative control grid)
+# - per-trial variables (_t0.._t6, incl. deregistration), area/practice at diagnosis, the negative control and the time-updated covariates on the 30-day grid (_g)
 # - edge cases for the ordering of events
 # - lab measurement chains
 #
@@ -155,7 +155,11 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
   stp <- sample(sprintf("E540000%02d", 1:42), n, replace = TRUE)
   region <- sample(c("North East", "North West", "Yorkshire and The Humber", "East Midlands", "West Midlands",
                      "East", "London", "South East", "South West"), n, replace = TRUE)
-  smoking <- sample(c("S", "E", "N", "M"), n, replace = TRUE, prob = c(0.2, 0.4, 0.35, 0.05))
+  ## Area and practice at the T2DM diagnosis (fixed)
+  d$cov_cat_deprivation_5 <- factor(if_else(runif(n) < 0.01, "Unknown", deprivation))
+  d$cov_cat_rural_urban <- if_else(runif(n) < 0.01, NA_integer_, rural_urban)
+  d$cov_cat_stp <- factor(stp)
+  d$cov_cat_region <- factor(if_else(runif(n) < 0.01, NA_character_, region))
   for (k in 0:(n_trials - 1L)) {
     t_k <- diag + trial_step * k
     registered_at_tk <- is.na(dereg) | dereg >= t_k
@@ -165,14 +169,6 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
     d[[paste0("cov_bin_carehome_t", k)]] <- runif(n) < 0.01
     d[[paste0("cov_bin_palliative_t", k)]] <- runif(n) < 0.005
     d[[paste0("cov_bin_metfin_interaction_t", k)]] <- runif(n) < 0.01
-    d[[paste0("cov_cat_deprivation_5_t", k)]] <- factor(if_else(runif(n) < 0.01, "Unknown", deprivation))
-    d[[paste0("cov_cat_rural_urban_t", k)]] <- factor(if_else(runif(n) < 0.01, NA_integer_, rural_urban))
-    d[[paste0("cov_cat_stp_t", k)]] <- factor(stp)
-    d[[paste0("cov_cat_region_t", k)]] <- factor(if_else(runif(n) < 0.01, NA_character_, region))
-    d[[paste0("cov_cat_smoking_status_t", k)]] <- factor(smoking)
-    d[[paste0("cov_num_consrate_t", k)]] <- as.numeric(rpois(n, 6))
-    d[[paste0("cov_num_counthba1c_t", k)]] <- as.numeric(rpois(n, 2))
-    d[[paste0("cov_num_countlifestyle_t", k)]] <- as.numeric(rpois(n, 1))
     # registration active on the trial start ends at the deregistration date (NA = still registered)
     d[[paste0("cens_date_dereg_t", k)]] <- if_else(registered_at_tk, dereg, as.Date(NA))
     d[[paste0("cens_bin_dereg_move_t", k)]] <- registered_at_tk & move
@@ -187,6 +183,25 @@ fn_modify_dummy_data_seqtrials <- function(data, studystart_date, studyend_date,
   for (i in 0:(n_grid - 1L)) {
     start <- diag + trial_step * i
     d[[paste0("out_date_fracture_g", i)]] <- maybe(0.004, start + sample(0:(trial_step - 1L), n, replace = TRUE))
+  }
+
+  ## Time-updated covariates on the 30-day grid (status at each interval start)
+  smoking <- sample(c("S", "E", "N", "M"), n, replace = TRUE, prob = c(0.2, 0.4, 0.35, 0.05))
+  consrate <- rpois(n, 6)
+  counthba1c <- rpois(n, 1)
+  countlifestyle <- rpois(n, 1)
+  for (i in 0:(n_grid - 1L)) {
+    quit <- smoking == "S" & runif(n) < 0.01
+    smoking[quit] <- "E"
+    recorded <- smoking == "M" & runif(n) < 0.03
+    smoking[recorded] <- sample(c("S", "E", "N"), sum(recorded), replace = TRUE)
+    consrate <- pmin(pmax(consrate + sample(-1:1, n, replace = TRUE), 0L), 365L)
+    counthba1c <- pmax(counthba1c + rbinom(n, 1, 0.12) - rbinom(n, 1, 0.04), 0L)
+    countlifestyle <- pmax(countlifestyle + rbinom(n, 1, 0.05) - rbinom(n, 1, 0.04), 0L)
+    d[[paste0("cov_cat_smoking_status_g", i)]] <- smoking
+    d[[paste0("cov_num_consrate_g", i)]] <- consrate
+    d[[paste0("cov_num_counthba1c_g", i)]] <- counthba1c
+    d[[paste0("cov_num_countlifestyle_g", i)]] <- countlifestyle
   }
 
   ##############################################################################
