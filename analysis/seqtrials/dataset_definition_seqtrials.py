@@ -5,14 +5,16 @@
 # Design: trial k starts at the T2DM diagnosis date + 30*k days (k = 0, ..., 6)
 # Eligibility is re-assessed at each trial start. 
 # No event-level tables possible in this repo, therefore the following kinds of variables:
-#   A. Fixed variables (no date needed)
+#   A. Fixed variables (no date needed, or at the T2DM diagnosis: deprivation, rural/urban, STP, region)
 #   B. First-ever dates up to study end (compared with each trial start in R:
 #      e.g. "before the trial start" = exclusion, "within 30 days after" = treatment)
-#   C. Status at each trial start, suffix _t0 ... _t6
-#   D. Lab values on the 30-day grid, suffix _g0 ... _g31: the most recent value at T2DM diagnosis + 30*i days, from diagnosis to study end
-#   E. Outcomes: first date between study start and study end (any prior COVID-19 = ineligible)
+#   C. Status at each trial start (eligibility), suffix _t0 ... _t6
+#   D. Lab measurements as a chain, suffix _m0 ... _m20 (should be long enough for a 2y max period, but we run a counting check on this)
+#   E. Outcomes: first date between study start and study end
 #   F. Loss to follow-up per trial (suffix _t0 ... _t6)
 #   G. Negative control outcome (fracture) per 30-day period (suffix _g0 ... _g31)
+#   H. Time-updated covariates at each 30-day interval start (smoking, consultation rate, HbA1c and lifestyle counts, suffix _g0 ... _g31).
+#      COVID-19 vaccination is time-updated in R from the dose dates (see chapter B3)
 #######################################################################################
 
 #######################################################################################
@@ -103,8 +105,8 @@ studyend_date = study_dates["studyend_date"]
 TRIAL_STEP = 30
 N_TRIALS = 7
 
-## Grid for the lab values: T2DM diagnosis + TRIAL_STEP*i days, i = 0, ..., N_GRID - 1,
-# up to study end for the earliest possible diagnosis (start of the T2DM window)
+## 30-day grid for the negative control outcome (fracture, section G) and the time-updated covariates (section H): T2DM diagnosis + TRIAL_STEP*i days, i = 0, ..., N_GRID - 1,
+# up to study end for the earliest possible diagnosis (start of the T2DM window). The lab values use measurement chains instead (section D)
 t2dm_window_start = date.fromisoformat(studystart_date) - timedelta(days=TRIAL_STEP * (N_TRIALS - 1))
 N_GRID = (date.fromisoformat(studyend_date) - t2dm_window_start).days // TRIAL_STEP + 1
 
@@ -136,6 +138,24 @@ dataset.cov_bin_healthcare_worker = (
     .exists_for_patient()
 )
 
+## Area and practice at the T2DM diagnosis (= trial 0 start), used for all trials: linked to the address and the registration, which rarely change during the follow-up
+## Index of Multiple Deprivation (IMD), in fifths
+imd_rounded = addresses.for_patient_on(dataset.elig_date_t2dm).imd_rounded
+dataset.cov_cat_deprivation_5 = case(
+    when((imd_rounded >= 0) & (imd_rounded < int(32844 * 1 / 5))).then("1 (most deprived)"),
+    when(imd_rounded < int(32844 * 2 / 5)).then("2"),
+    when(imd_rounded < int(32844 * 3 / 5)).then("3"),
+    when(imd_rounded < int(32844 * 4 / 5)).then("4"),
+    when(imd_rounded <= 32844).then("5 (least deprived)"),
+    otherwise="Unknown"
+)
+## Rural/urban classification of the address
+dataset.cov_cat_rural_urban = addresses.for_patient_on(dataset.elig_date_t2dm).rural_urban_classification
+## STP and region of the practice registration
+registration_t2dm = practice_registrations.for_patient_on(dataset.elig_date_t2dm)
+dataset.cov_cat_stp = registration_t2dm.practice_stp
+dataset.cov_cat_region = registration_t2dm.practice_nuts1_region_name
+
 #######################################################################################
 # B. FIRST-EVER DATES (up to study end)
 #######################################################################################
@@ -147,7 +167,8 @@ dataset.out_date_death = ons_deaths.date
 # Eligibility: no prescription BEFORE the trial start (strictly before, i.e. starting on the trial start day counts as treatment, as in landmark). The same dates define the treatment (start within 30 days after the trial start) and deviations from it, hence exp_*
 dataset.exp_date_metfin_first = first_matching_med_dmd_before(metformin_dmd, studyend_date).date
 ## Metformin monotherapy (without other antidiabetic drugs in the same product): only this counts as treatment start (as in landmark).
-# In R, per trial: metformin mono started within 30 days after the trial start = treated; no antidiabetic drug = control; metformin combo or another drug = excluded from that trial.
+# In R, per trial: metformin mono started within 30 days after the trial start AS THE FIRST antidiabetic drug = treated; no antidiabetic drug = control;
+# metformin combo or another drug (without, or before, metformin mono) = excluded from that trial.
 # The class codelists below include the combination products with metformin, i.e. a combo prescription sets both exp_date_metfin_first and the date of the other class
 dataset.exp_date_metfin_mono_first = first_matching_med_dmd_before(metformin_mono_dmd, studyend_date).date
 dataset.exp_date_sulfo_first = first_matching_med_dmd_before(sulfonylurea_dmd, studyend_date).date
@@ -159,7 +180,7 @@ dataset.exp_date_megli_first = first_matching_med_dmd_before(meglitinides_dmd, s
 dataset.exp_date_agi_first = first_matching_med_dmd_before(agi_dmd, studyend_date).date
 dataset.exp_date_insulin_first = first_matching_med_dmd_before(insulin_dmd, studyend_date).date
 
-## Contraindications to metformin: first-ever record (eligibility: on or before the trial start)
+## Contraindications to metformin: first-ever record (eligibility, in R: on or before the metformin start if started in the trial's first interval, otherwise on or before the trial start)
 # Known hypersensitivity / intolerance to metformin
 dataset.cov_date_metfin_allergy_first = first_matching_event_clinical_snomed_before(metformin_allergy_snomed_clinical, studyend_date).date
 # Moderate to severe renal impairment (CKD stage 4/5), primary care or hospital (any diagnosis position)
@@ -173,8 +194,9 @@ dataset.cov_date_liver_cirrhosis_first = minimum_of(
     first_matching_event_apc_before(advanced_decompensated_cirrhosis_icd10, studyend_date).admission_date
 )
 
-#### B2. Comorbidities (confounders): first-ever record in primary care or hospital (any diagnosis position); in R: present at trial k = date on or before the trial start
-## Obesity (codes; the BMI value itself is on the grid, see D)
+#### B2. Comorbidities (confounders): first-ever record in primary care or hospital (any diagnosis position); in R: present in an interval = date on or before the
+# interval start, or on or before the treatment start in the interval with a treatment change
+## Obesity (codes; the BMI values are in the measurement chain, see D)
 dataset.cov_date_obesity = minimum_of(
     first_matching_event_clinical_snomed_before(bmi_obesity_snomed_clinical, studyend_date).date,
     first_matching_event_apc_before(bmi_obesity_icd10, studyend_date).admission_date
@@ -264,7 +286,7 @@ dataset.cov_date_prediabetes = minimum_of(
     ).date
 )
 
-#### B3. COVID-19 vaccination (confounder; time-updated in R: number of doses = dose dates on or before the trial start / grid date)
+#### B3. COVID-19 vaccination (confounder; time-updated in R: number of doses = dose dates on or before the interval start, or the treatment start in the interval with a treatment change)
 # Based on https://github.com/opensafely/covid-vaccine-history: vaccinations table, target disease SARS-CoV-2, doses from the start of the vaccination programme (2020-12-07; earlier records = vaccine trials, excluded) up to study end.
 # Doses less than 14 days after the previous (kept) dose are not counted (duplicates/data quality), applied directly in the chain below: dose n = first record at least 14 days after dose n-1.
 # Up to study end (2022-03-01) at most ~4 doses (primary course, 3rd primary dose for the immunosuppressed, autumn 2021 booster); dose 6 should be (almost) empty (will be checked in R)
@@ -337,120 +359,59 @@ for k in range(N_TRIALS):
         last_matching_med_dmd_between(metformin_interaction_dmd, trial_start - days(14), trial_start).exists_for_patient()
     )
 
-    ## Index of Multiple Deprivation (IMD) on the trial start, in fifths (rank rounded to the nearest 100; 32844 LSOAs in England)
-    imd_rounded = addresses.for_patient_on(trial_start).imd_rounded
-    dataset.add_column(
-        f"cov_cat_deprivation_5_t{k}",
-        case(
-            when((imd_rounded >= 0) & (imd_rounded < int(32844 * 1 / 5))).then("1 (most deprived)"),
-            when(imd_rounded < int(32844 * 2 / 5)).then("2"),
-            when(imd_rounded < int(32844 * 3 / 5)).then("3"),
-            when(imd_rounded < int(32844 * 4 / 5)).then("4"),
-            when(imd_rounded <= 32844).then("5 (least deprived)"),
-            otherwise="Unknown"
-        )
-    )
-
-    ## Rural/urban classification of the address on the trial start
-    dataset.add_column(f"cov_cat_rural_urban_t{k}", addresses.for_patient_on(trial_start).rural_urban_classification)
-
-    ## STP and region of the practice registration on the trial start
-    registration = practice_registrations.for_patient_on(trial_start)
-    dataset.add_column(f"cov_cat_stp_t{k}", registration.practice_stp)
-    dataset.add_column(f"cov_cat_region_t{k}", registration.practice_nuts1_region_name)
-
-    ## Smoking status on the trial start (as in landmark): most recent smoking code (S, E, N, M); never/missing are reclassified as ex-smoker if any smoking code was ever recorded
-    most_recent_smoking_cat = last_matching_event_clinical_ctv3_before(smoking_clear, trial_start).ctv3_code.to_category(smoking_clear)
-    ever_smoked = last_matching_event_clinical_ctv3_before(ever_smoking, trial_start).exists_for_patient()
-    dataset.add_column(
-        f"cov_cat_smoking_status_t{k}",
-        case(
-            when(most_recent_smoking_cat == "S").then("S"),
-            when(most_recent_smoking_cat == "E").then("E"),
-            when((most_recent_smoking_cat == "N") & ever_smoked).then("E"),
-            when(most_recent_smoking_cat == "N").then("N"),
-            when((most_recent_smoking_cat == "M") & ever_smoked).then("E"),
-            otherwise="M"
-        )
-    )
-
-    ## Consultation rate: number of attended appointments in the year (366 days) before or on the trial start, capped at 365 (as in landmark); proxy for health-seeking behaviour
-    consultations = appointments.where(
-        appointments.status.is_in([
-            "Arrived",
-            "In Progress",
-            "Finished",
-            "Visit",
-            "Waiting",
-            "Patient Walked Out",
-        ])
-        & appointments.start_date.is_on_or_between(trial_start - days(366), trial_start)
-    ).count_for_patient()
-    dataset.add_column(
-        f"cov_num_consrate_t{k}",
-        case(when(consultations <= 365).then(consultations), otherwise=365)
-    )
-
-    ## Number of HbA1c tests (any HbA1c code, with or without a value) in the 2 years before or on the trial start
-    dataset.add_column(
-        f"cov_num_counthba1c_t{k}",
-        count_matching_event_clinical_snomed_between(hba1c_measurement_snomed, trial_start - days(2 * 366), trial_start)
-    )
-
-    ## Number of lifestyle advice codes in the 2 years before or on the trial start
-    dataset.add_column(
-        f"cov_num_countlifestyle_t{k}",
-        count_matching_event_clinical_snomed_between(lifestyle_advice_snomed, trial_start - days(2 * 366), trial_start)
-    )
-
 #######################################################################################
-# D. LAB VALUES ON THE 30-DAY GRID (suffix _g0 ... _g31)
+# D. LAB MEASUREMENTS AS A CHAIN (suffix _m0 ... _m20)
 #######################################################################################
-## HbA1c (IFCC, mmol/mol): most recent value within 2 years before or on the grid point
-# Eligibility at trial k: value at grid point k exists and is <= 75 mmol/mol (as in landmark).
-# Missing and non-positive values are skipped (then the previous valid value is used, LVCF).
-# The remaining plausibility checks are done in R
-hba1c_valid = (
-    clinical_events.where(clinical_events.snomedct_code.is_in(hba1c_snomed))
-    .where(clinical_events.numeric_value > 0)
-)
-for i in range(N_GRID):
-    grid_date = dataset.elig_date_t2dm + days(TRIAL_STEP * i)
-    hba1c_last = (
-        hba1c_valid.where(clinical_events.date.is_on_or_between(grid_date - days(LOOKBACK_LAB), grid_date))
+# Extraction without selection (data assembly principle: which value is assigned to which 30-day interval is decided centrally afterwards in R).
+# Event-level tables are not possible in this repo, so the measurements are extracted as a chain:
+# _m0: most recent measurement on or before the T2DM diagnosis, within 2 years
+# _m1 ... _m20: measurement n = first measurement strictly AFTER measurement n-1 (m1: strictly after the diagnosis), up to study end. Several measurements on the same day: one is kept (last_for_patient: highest value that day / first_for_patient: lower value that day)
+# _count: number of measurements after the diagnosis up to study end (to check that 20 is enough; if the count is > 20, the last ones are missing)
+# Only records with a value are used, no plausibility filter here (done in R, so an implausible value does not hide an earlier valid one).
+N_LAB_CHAIN = 20
+studyend_plus1 = date.fromisoformat(studyend_date) + timedelta(days=1)
+
+def lab_events(lab):
+    """Measurements of a lab with a value (BMI: recorded BMI, CTV3 22K.., at age 16 or older, as in landmark)"""
+    if lab == "bmi":
+        age_threshold = patients.date_of_birth + days(int(365.25 * 16))
+        events = clinical_events.where(clinical_events.ctv3_code == CTV3Code("22K..")).where(clinical_events.date >= age_threshold)
+    else:
+        codelist = {"hba1c": hba1c_snomed, "chol": cholesterol_snomed, "hdl_chol": hdl_cholesterol_snomed}[lab]
+        events = clinical_events.where(clinical_events.snomedct_code.is_in(codelist))
+    return events.where(clinical_events.numeric_value.is_not_null())
+
+for lab in ["hba1c", "bmi", "chol", "hdl_chol"]:
+    events = lab_events(lab)
+    ## m0: most recent on or before the diagnosis, within 2 years
+    m0 = (
+        events.where(clinical_events.date.is_on_or_between(dataset.elig_date_t2dm - days(LOOKBACK_LAB), dataset.elig_date_t2dm))
         .sort_by(clinical_events.date)
         .last_for_patient()
     )
-    dataset.add_column(f"cov_num_hba1c_g{i}", hba1c_last.numeric_value)
-    dataset.add_column(f"cov_date_hba1c_g{i}", hba1c_last.date)
-
-## BMI, total cholesterol and HDL cholesterol: most recent value (and its date) within 2 years before or on the grid point
-# Missing and non-positive values are skipped; the plausibility checks are done in R (e.g. BMI 12-70, as in landmark)
-for i in range(N_GRID):
-    grid_date = dataset.elig_date_t2dm + days(TRIAL_STEP * i)
-
-    ## BMI: recorded BMI (CTV3 22K..), measured at age 16 or older (helper from landmark)
-    bmi_last = most_recent_bmi(
-        where=clinical_events.date.is_on_or_between(grid_date - days(LOOKBACK_LAB), grid_date) & (clinical_events.numeric_value > 0),
-        minimum_age_at_measurement=16
+    dataset.add_column(f"cov_num_{lab}_m0", m0.numeric_value)
+    dataset.add_column(f"cov_date_{lab}_m0", m0.date)
+    ## m1 ... m20: chain after the diagnosis
+    previous_date = dataset.elig_date_t2dm
+    for n in range(1, N_LAB_CHAIN + 1):
+        m = (
+            events.where(clinical_events.date.is_after(previous_date) & clinical_events.date.is_before(studyend_plus1))
+            .sort_by(clinical_events.date)
+            .first_for_patient()
+        )
+        dataset.add_column(f"cov_num_{lab}_m{n}", m.numeric_value)
+        dataset.add_column(f"cov_date_{lab}_m{n}", m.date)
+        previous_date = m.date
+    ## number of measurements after the diagnosis (check of the chain length)
+    dataset.add_column(
+        f"cov_num_{lab}_count",
+        events.where(clinical_events.date.is_after(dataset.elig_date_t2dm) & clinical_events.date.is_before(studyend_plus1)).count_for_patient()
     )
-    dataset.add_column(f"cov_num_bmi_g{i}", bmi_last.numeric_value)
-    dataset.add_column(f"cov_date_bmi_g{i}", bmi_last.date)
-
-    ## Total cholesterol
-    chol_last = last_matching_event_clinical_snomed_between(cholesterol_snomed, grid_date - days(LOOKBACK_LAB), grid_date, where=clinical_events.numeric_value > 0)
-    dataset.add_column(f"cov_num_chol_g{i}", chol_last.numeric_value)
-    dataset.add_column(f"cov_date_chol_g{i}", chol_last.date)
-
-    ## HDL cholesterol
-    hdl_chol_last = last_matching_event_clinical_snomed_between(hdl_cholesterol_snomed, grid_date - days(LOOKBACK_LAB), grid_date, where=clinical_events.numeric_value > 0)
-    dataset.add_column(f"cov_num_hdl_chol_g{i}", hdl_chol_last.numeric_value)
-    dataset.add_column(f"cov_date_hdl_chol_g{i}", hdl_chol_last.date)
 
 #######################################################################################
 # E. OUTCOMES (first date between study start and study end, both inclusive)
 #######################################################################################
-# Any prior COVID-19 (out_date_covid, and Long COVID/post-viral fatigue codes) on or before the trial start = ineligible (applied in R).
+# Any prior COVID-19 (out_date_covid, and Long COVID/post-viral fatigue codes) on or before the trial start (or the metformin start, if started in the trial's first interval) = ineligible (applied in R).
 # Hence, for the eligible people, the first date in the study period is the first event after the trial start, and first dates are sufficient for all COVID-19 outcomes.
 # COVID-19 codes and tests do not exist before 2020, hence no events are lost by starting at study start.
 
@@ -500,7 +461,7 @@ dataset.out_date_longcovid_virfat = minimum_of(dataset.out_date_longcovid, datas
 
 ### POSITIVE CONTROL: diabetes-related death (T2DM anywhere on the death certificate; ICD-10 with "X" padding, as cause of death is matched exactly)
 # CAVEAT (kept for now): T2DM is often a contributing cause on deaths from any cause, incl. COVID-19 deaths (overlap with the primary outcome); its recording may depend on treatment; and the expected effect of metformin within 1-2 years is unknown.
-# A second positive control, the HbA1c change after the trial start, is derived in R from the HbA1c grid (D)
+# A second positive control, the HbA1c change after the trial start, is to be derived in R from the HbA1c measurement chain (D)
 dataset.out_date_dm_death = case(
     when(matching_death_between(dmalgo_type2_icd10, studystart_date, studyend_date)).then(ons_deaths.date)
 )
@@ -536,4 +497,53 @@ for i in range(N_GRID):
     dataset.add_column(
         f"out_date_fracture_g{i}",
         first_matching_event_apc_between(fracture_icd10, period_start, period_end).admission_date
+    )
+
+#######################################################################################
+# H. TIME-UPDATED COVARIATES ON THE 30-DAY GRID (suffix _g0 ... _g31)
+#######################################################################################
+# Status at the start of each 30-day interval i
+# I used a grid instead of a chain (as for the labs, section D):
+# - A chain works for the labs because the covariate is ONE event (the latest value), there are few of them, and R can then pick the latest value on any reference date (i.e. start of interval or just before treatment change).
+# - The counts are rolling windows over MANY events (consultations up to 365 per year, plus the days before the diagnosis), a chain would need every event date (hundreds of columns) vs the 32 grid columns.
+# - Smoking could be a chain, but also likely computationally intensive without event-level data and gain likely very small
+consultation_status = ["Arrived", "In Progress", "Finished", "Visit", "Waiting", "Patient Walked Out"]
+for i in range(N_GRID):
+    period_start = dataset.elig_date_t2dm + days(TRIAL_STEP * i)
+
+    ## Smoking status (as in landmark): most recent smoking code (S, E, N, M); never/missing are reclassified as ex-smoker if any smoking code was ever recorded
+    most_recent_smoking_cat = last_matching_event_clinical_ctv3_before(smoking_clear, period_start).ctv3_code.to_category(smoking_clear)
+    ever_smoked = last_matching_event_clinical_ctv3_before(ever_smoking, period_start).exists_for_patient()
+    dataset.add_column(
+        f"cov_cat_smoking_status_g{i}",
+        case(
+            when(most_recent_smoking_cat == "S").then("S"),
+            when(most_recent_smoking_cat == "E").then("E"),
+            when((most_recent_smoking_cat == "N") & ever_smoked).then("E"),
+            when(most_recent_smoking_cat == "N").then("N"),
+            when((most_recent_smoking_cat == "M") & ever_smoked).then("E"),
+            otherwise="M"
+        )
+    )
+
+    ## Consultation rate: number of attended appointments in the year (366 days) before or on the interval start, capped at 365 (as in landmark); proxy for health-seeking behaviour
+    consultations = appointments.where(
+        appointments.status.is_in(consultation_status)
+        & appointments.start_date.is_on_or_between(period_start - days(366), period_start)
+    ).count_for_patient()
+    dataset.add_column(
+        f"cov_num_consrate_g{i}",
+        case(when(consultations <= 365).then(consultations), otherwise=365)
+    )
+
+    ## Number of HbA1c tests (any HbA1c code, with or without a value) in the 2 years before or on the interval start
+    dataset.add_column(
+        f"cov_num_counthba1c_g{i}",
+        count_matching_event_clinical_snomed_between(hba1c_measurement_snomed, period_start - days(2 * 366), period_start)
+    )
+
+    ## Number of lifestyle advice codes in the 2 years before or on the interval start
+    dataset.add_column(
+        f"cov_num_countlifestyle_g{i}",
+        count_matching_event_clinical_snomed_between(lifestyle_advice_snomed, period_start - days(2 * 366), period_start)
     )

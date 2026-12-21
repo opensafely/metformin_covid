@@ -29,6 +29,9 @@ PALLIATIVE = "1025611000000105"  # palliative_snomed
 FRACTURE = "M484"  # fracture_icd10
 COVID_ICD10 = "U071"  # covid_codes_incl_clin_diag
 COVID_VACCINE = "SARS-2 CORONAVIRUS"
+HBA1C_TEST = "1003671000000109"  # hba1c_measurement_snomed (HbA1c test count)
+SMOKING_NEVER = "1371."  # smoking_clear, category N (not in ever_smoking)
+SMOKING_CURRENT = "1372."  # smoking_clear, category S (also in ever_smoking)
 
 EVENT_TABLES = [
     "addresses", "apcs", "appointments", "clinical_events", "emergency_care_attendances",
@@ -58,50 +61,72 @@ def registration(start, end):
 
 test_data = {
     ###################################################################################
-    # D. LAB GRID
+    # D. LAB CHAIN (m0 = last on or before diagnosis within 2 years; m1.. = strictly after the previous one)
     ###################################################################################
-    ## 1: HbA1c, BMI, cholesterol, HDL: window boundaries, invalid values skipped, no leaking from later dates
+    ## 1: HbA1c, BMI, cholesterol, HDL: window boundaries, no plausibility filter, missing values skipped,
+    ##    same-day duplicates kept once, nothing after study end
     1: make_patient(
         clinical_events=[
             # HbA1c
-            {"date": d(-732), "snomedct_code": HBA1C, "numeric_value": 55},    # exactly 2 years (732 days) before g0 -> included
-            {"date": d(-10), "snomedct_code": HBA1C, "numeric_value": 0},      # invalid -> skipped
-            {"date": d(30), "snomedct_code": HBA1C, "numeric_value": 60},      # on g1 -> included in g1, not in g0
-            {"date": d(31), "snomedct_code": HBA1C, "numeric_value": 70},      # day after g1 -> first in g2
-            {"date": d(59), "snomedct_code": HBA1C, "numeric_value": None},    # missing value -> skipped
+            {"date": d(-732), "snomedct_code": HBA1C, "numeric_value": 55},    # exactly 2 years before diagnosis, but not the latest -> not m0
+            {"date": d(-10), "snomedct_code": HBA1C, "numeric_value": 0},      # latest before diagnosis -> m0 (implausible value kept, cleaned in R)
+            {"date": d(0), "snomedct_code": HBA1C, "numeric_value": None},     # no value -> skipped
+            {"date": d(30), "snomedct_code": HBA1C, "numeric_value": 60},      # m1
+            {"date": d(30), "snomedct_code": HBA1C, "numeric_value": 60},      # same-day duplicate -> not a new chain element
+            {"date": d(31), "snomedct_code": HBA1C, "numeric_value": 70},      # m2
+            {"date": d(59), "snomedct_code": HBA1C, "numeric_value": None},    # no value -> skipped
+            {"date": date(2022, 3, 2), "snomedct_code": HBA1C, "numeric_value": 50},  # after study end -> not in the chain
             # BMI
             {"date": d(-5), "ctv3_code": BMI_CTV3, "numeric_value": 30.5},
-            {"date": d(-1), "ctv3_code": BMI_CTV3, "numeric_value": 0},        # invalid -> skipped
+            {"date": d(-1), "ctv3_code": BMI_CTV3, "numeric_value": 0},        # latest -> m0 (implausible, cleaned in R)
             # Cholesterol and HDL
-            {"date": d(-100), "snomedct_code": CHOL, "numeric_value": 5.5},
-            {"date": d(40), "snomedct_code": CHOL, "numeric_value": 0},        # invalid -> skipped
+            {"date": d(-100), "snomedct_code": CHOL, "numeric_value": 5.5},    # m0
+            {"date": d(40), "snomedct_code": CHOL, "numeric_value": 0},        # m1 (implausible, cleaned in R)
             {"date": d(-100), "snomedct_code": HDL, "numeric_value": 1.5},
         ],
         expected_in_population=True,
         expected_columns={
-            "cov_num_hba1c_g0": 55, "cov_date_hba1c_g0": d(-732),
-            "cov_num_hba1c_g1": 60, "cov_date_hba1c_g1": d(30),
-            "cov_num_hba1c_g2": 70, "cov_date_hba1c_g2": d(31),
-            "cov_num_hba1c_g25": 70, "cov_date_hba1c_g25": d(31),  # g25 = D+750: D+31 still within 732 days
-            "cov_num_hba1c_g26": None, "cov_date_hba1c_g26": None,  # g26 = D+780: D+31 too old, D+59 has no value
-            "cov_num_bmi_g0": 30.5, "cov_date_bmi_g0": d(-5),
-            "cov_num_chol_g0": 5.5, "cov_date_chol_g0": d(-100),
-            "cov_num_chol_g2": 5.5, "cov_date_chol_g2": d(-100),
-            "cov_num_hdl_chol_g0": 1.5, "cov_date_hdl_chol_g0": d(-100),
+            "cov_num_hba1c_m0": 0, "cov_date_hba1c_m0": d(-10),
+            "cov_num_hba1c_m1": 60, "cov_date_hba1c_m1": d(30),
+            "cov_num_hba1c_m2": 70, "cov_date_hba1c_m2": d(31),
+            "cov_num_hba1c_m3": None, "cov_date_hba1c_m3": None,
+            "cov_num_hba1c_count": 3,  # d(30) twice and d(31); not the one without value or after study end
+            "cov_num_bmi_m0": 0, "cov_date_bmi_m0": d(-1),
+            "cov_num_bmi_m1": None,
+            "cov_num_chol_m0": 5.5, "cov_date_chol_m0": d(-100),
+            "cov_num_chol_m1": 0, "cov_date_chol_m1": d(40),
+            "cov_num_hdl_chol_m0": 1.5, "cov_date_hdl_chol_m0": d(-100),
+            "cov_num_hdl_chol_count": 0,
         },
     ),
-    ## 2: HbA1c 733 days before g0 -> outside the window
+    ## 2: HbA1c 733 days before diagnosis -> outside the window; on the diagnosis day -> m0
     2: make_patient(
-        clinical_events=[{"date": d(-733), "snomedct_code": HBA1C, "numeric_value": 50}],
+        clinical_events=[
+            {"date": d(-733), "snomedct_code": HBA1C, "numeric_value": 50},
+            {"date": d(0), "ctv3_code": BMI_CTV3, "numeric_value": 28},
+        ],
         expected_in_population=True,
-        expected_columns={"cov_num_hba1c_g0": None, "cov_date_hba1c_g0": None},
+        expected_columns={
+            "cov_num_hba1c_m0": None, "cov_date_hba1c_m0": None,
+            "cov_num_bmi_m0": 28, "cov_date_bmi_m0": d(0),
+        },
     ),
     ## 3: BMI measured before the age of 16 -> ignored
     3: make_patient(
         patients={"date_of_birth": date(2005, 6, 1), "sex": "male"},
         clinical_events=[{"date": d(-1), "ctv3_code": BMI_CTV3, "numeric_value": 25}],
         expected_in_population=True,
-        expected_columns={"cov_num_bmi_g0": None, "cov_num_age_t0": 15},
+        expected_columns={"cov_num_bmi_m0": None, "cov_num_age_t0": 15},
+    ),
+    ## 13: a chain longer than 20 -> m20 is the 20th measurement after diagnosis, the count is 22
+    13: make_patient(
+        clinical_events=[{"date": d(10 * n), "snomedct_code": HBA1C, "numeric_value": 50 + n} for n in range(1, 23)],
+        expected_in_population=True,
+        expected_columns={
+            "cov_num_hba1c_m1": 51, "cov_date_hba1c_m1": d(10),
+            "cov_num_hba1c_m20": 70, "cov_date_hba1c_m20": d(200),
+            "cov_num_hba1c_count": 22,
+        },
     ),
 
     ###################################################################################
@@ -157,7 +182,7 @@ test_data = {
         expected_columns={
             "cov_bin_registered_t0": True,
             "cens_date_dereg_t0": None, "cens_bin_dereg_move_t0": False,
-            "cov_cat_region_t0": "London",
+            "cov_cat_region": "London", "cov_cat_stp": "E54000001",
         },
     ),
     ## 7: new registration the day after the deregistration -> practice move; at trial 4 the new registration is active
@@ -246,6 +271,32 @@ test_data = {
             "out_date_dm_death": d(200),
             "out_date_covid_death": None,
             "cov_date_prediabetes": d(-200),
+        },
+    ),
+
+    ###################################################################################
+    # H. TIME-UPDATED COVARIATES ON THE 30-DAY GRID (status at D+30i, inclusive)
+    ###################################################################################
+    ## 13: smoking changes during the follow-up, window boundaries of the consultation rate (366 days), and a HbA1c test count (732 days)
+    13: make_patient(
+        clinical_events=[
+            {"date": d(-100), "ctv3_code": SMOKING_NEVER},     # g0: never
+            {"date": d(30), "ctv3_code": SMOKING_CURRENT},     # on g1 -> smoker from g1 (also an ever-smoking code)
+            {"date": d(65), "ctv3_code": SMOKING_NEVER},       # g3: latest = never, but ever smoked -> ex-smoker
+            {"date": d(-732), "snomedct_code": HBA1C_TEST},    # g0 - 732 days -> counted in g0, not in g1
+        ],
+        appointments=[
+            {"start_date": d(-366), "status": "Finished"},     # g0 - 366 days -> counted in g0, not in g1
+            {"start_date": d(30), "status": "Finished"},       # on g1 -> counted in g1
+            {"start_date": d(31), "status": "Cancelled by Patient"},  # not attended -> not counted
+        ],
+        expected_in_population=True,
+        expected_columns={
+            "cov_cat_smoking_status_g0": "N", "cov_cat_smoking_status_g1": "S",
+            "cov_cat_smoking_status_g2": "S", "cov_cat_smoking_status_g3": "E",
+            "cov_num_consrate_g0": 1, "cov_num_consrate_g1": 1, "cov_num_consrate_g2": 1,
+            "cov_num_counthba1c_g0": 1, "cov_num_counthba1c_g1": 0,
+            "cov_num_countlifestyle_g0": 0,
         },
     ),
 }
