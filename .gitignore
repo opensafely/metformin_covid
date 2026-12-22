@@ -11,3 +11,6 @@ venv/
 .Rproj.user/
 .devcontainer/ehrql-main/
 .positai
+# Local Word documents in docs/ (notes, tables): never commit (protocol/*.docx stay tracked)
+docs/*.docx
+~$*.docx
