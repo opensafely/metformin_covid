@@ -1,10 +1,10 @@
 version: '5.0'
 
-# This project.yaml contains two independent pipelines. Do NOT use run_all.
-# Run one pipeline via its collector action (dependencies run automatically):
-#   opensafely run run_landmark -> original landmark pipeline (actions without prefix, outputs in output/)
+# This project.yaml contains two independent pipelines and one side analysis
+# Run each via its final action collector:
+#   opensafely run run_landmark -> original landmark pipeline, primary/default pipeline (actions without prefix, outputs in output/)
 #   opensafely run st_run_all -> sequential trials pipeline (actions prefixed st_, outputs in output/seqtrials/)
-# add -f to force everything upstream to run again
+#   opensafely run dac_diabetes_algo_Eastwood dac_diabetes_algo_DDSC -> diabetes algorithm comparison (actions prefixed dac_, outputs in output/Eastwood/ and output/DDSC/)
 
 actions:
 
@@ -714,3 +714,48 @@ actions:
     outputs:
       moderately_sensitive:
         done: output/seqtrials/st_done.txt
+
+  ##############################################################################
+  # DIABETES ALGORITHM COMPARISON (prefix dac_, scripts in analysis/dm_algo_comparison/)
+  # Eastwood vs DDSC, diabetes-algo v0.0.16, same population and observation window
+  # The action writes to output/Eastwood/ and output/DDSC/ (fixed by the action)
+  # Run both: opensafely run dac_diabetes_algo_Eastwood dac_diabetes_algo_DDSC
+  ##############################################################################
+
+  dac_generate_dataset_Eastwood:
+    run: ehrql:v1 generate-dataset analysis/dm_algo_comparison/dataset_definition_Eastwood.py --output output/dm_algo_comparison/input_Eastwood.arrow
+    needs:
+    - st_study_dates
+    outputs:
+      highly_sensitive:
+        dataset: output/dm_algo_comparison/input_Eastwood.arrow
+
+  dac_diabetes_algo_Eastwood:
+    run: diabetes-algo:v0.0.16 --algorithm=Eastwood --df_input=dm_algo_comparison/input_Eastwood.arrow --df_output=data_processed.csv.gz --flowchart=TRUE
+    needs:
+    - dac_generate_dataset_Eastwood
+    outputs:
+      highly_sensitive:
+        csv.gz: output/Eastwood/data_processed.csv.gz
+      moderately_sensitive:
+        flowchart: output/Eastwood/data_processed_Eastwood_flowchart.svg
+        flowchart_counts: output/Eastwood/data_processed_Eastwood_flowchart_counts.csv
+
+  dac_generate_dataset_DDSC:
+    run: ehrql:v1 generate-dataset analysis/dm_algo_comparison/dataset_definition_DDSC.py --output output/dm_algo_comparison/input_DDSC.arrow
+    needs:
+    - st_study_dates
+    outputs:
+      highly_sensitive:
+        dataset: output/dm_algo_comparison/input_DDSC.arrow
+
+  dac_diabetes_algo_DDSC:
+    run: diabetes-algo:v0.0.16 --algorithm=DDSC --df_input=dm_algo_comparison/input_DDSC.arrow --df_output=data_processed.csv.gz --flowchart=TRUE
+    needs:
+    - dac_generate_dataset_DDSC
+    outputs:
+      highly_sensitive:
+        csv.gz: output/DDSC/data_processed.csv.gz
+      moderately_sensitive:
+        flowchart: output/DDSC/data_processed_DDSC_flowchart.svg
+        flowchart_counts: output/DDSC/data_processed_DDSC_flowchart_counts.csv
