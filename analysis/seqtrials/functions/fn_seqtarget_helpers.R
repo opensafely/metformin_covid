@@ -115,3 +115,13 @@ fn_check_seqtarget_input <- function(data, id, time, binary_cols, covariate_cols
   }
   invisible(TRUE)
 }
+
+# Control trials with a deviation: control trial starts (eligible = 1, treat = 0) of people who start a drug (treat = 1) in a later row. In PP they are censored at the drug start, in ITT they stay control trials
+# Returns the deviating control trial-start rows (one row per trial)
+fn_deviating_control_trials <- function(data) {
+  first_treat <- data %>% filter(treat == 1L) %>% summarise(t_treat = min(time), .by = patient_id)
+  data %>%
+    filter(eligible == 1L, treat == 0L) %>%
+    inner_join(first_treat, by = "patient_id") %>%
+    filter(t_treat > time)
+}

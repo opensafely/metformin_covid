@@ -706,11 +706,52 @@ actions:
         flowchart_severecovid: output/seqtrials/data_description/flowchart_trials_severecovid_midpoint6.csv
         checks: output/seqtrials/data_description/checks_seqtrials_midpoint6.csv
 
-  # Collector: runs the full seqtrials pipeline (we only have to add the final st_ action to 'needs')
+  # Input for SEQTaRget::SEQuential(), all outcomes (the data, and the arguments, options and model formulas of the analyses ITT, PP, PP truncated)
+  st_prepare_seqtarget:
+    run: r:v2 analysis/seqtrials/prepare_seqtarget.R
+    needs:
+    - st_data_process_seqtrials
+    outputs:
+      highly_sensitive:
+        datasets: output/seqtrials/seqtarget/input_*.arrow
+        spec: output/seqtrials/seqtarget/spec.rds
+      moderately_sensitive:
+        formulas: output/seqtrials/seqtarget/formulas.csv
+        summary: output/seqtrials/seqtarget/summary_midpoint6.csv
+
+  # One action per outcome and analysis: run_seqtarget.R <outcome> <analysis>, results in results/<outcome>/<analysis>/
+  # To add an outcome: 
+  ## 1. Build its dataset with fn_build_outcome_dataset() in data_process_seqtrials.R
+  ## 2. Add one row (name, outcome label, competing event label) to the outcomes table in prepare_seqtarget.R, see "0.1 Settings"
+  ## 3. Copy the three yaml blocks below and replace severecovid (4 times per block).
+  
+  ### Severe COVID-19 (primary outcome)
+  st_seqtarget_severecovid_itt:
+    run: r:v2 analysis/seqtrials/run_seqtarget.R severecovid itt
+    needs: [st_prepare_seqtarget]
+    outputs:
+      moderately_sensitive:
+        results: output/seqtrials/seqtarget/results/severecovid/itt/*.csv
+
+  st_seqtarget_severecovid_pp:
+    run: r:v2 analysis/seqtrials/run_seqtarget.R severecovid pp
+    needs: [st_prepare_seqtarget]
+    outputs:
+      moderately_sensitive:
+        results: output/seqtrials/seqtarget/results/severecovid/pp/*.csv
+
+  st_seqtarget_severecovid_pp_p99:
+    run: r:v2 analysis/seqtrials/run_seqtarget.R severecovid pp_p99
+    needs: [st_prepare_seqtarget]
+    outputs:
+      moderately_sensitive:
+        results: output/seqtrials/seqtarget/results/severecovid/pp_p99/*.csv
+
+  # Collector: runs the full seqtrials pipeline (we only have to add the final st_ action to 'needs'), but SEQTaRget is not yet in the OpenSAFELY R image, hence stop at st_prepare_seqtarget!
   st_run_all:
     run: r:v2 analysis/pipeline_done.R seqtrials
     needs:
-    - st_data_process_seqtrials
+    - st_prepare_seqtarget
     outputs:
       moderately_sensitive:
         done: output/seqtrials/st_done.txt
